@@ -2,183 +2,121 @@
 
 ## Overview
 
-This repository demonstrates how to set up AWS Systems Manager Session Manager for secure shell access to private EC2 instances without requiring SSH keys, bastion hosts, or direct internet connectivity. The infrastructure is built using Terraform and showcases best practices for secure, private instance management in AWS.
+This project shows how to connect to private EC2 instances using **AWS Systems Manager (SSM) Session Manager** without SSH keys, bastion hosts, public IPs, or NAT Gateways. Everything is provisioned with **Terraform** in `eu-west-1` (`t3.micro`), paired with a custom **Packer-built Ubuntu 24.04 AMI** (`no-ssm-agent`) that installs the SSM Agent via user data over an **S3 Gateway Endpoint**.
 
-## What This Repository Is About
+## Architecture
 
-This project provides a complete infrastructure-as-code solution for:
+* **Interface VPC Endpoints (`ssm`, `ssmmessages`, `ec2messages`)** create ENIs in the private subnets and send SSM control/session traffic privately over **AWS PrivateLink**.
 
-- **Secure Remote Access**: Connect to private EC2 instances using AWS Session Manager without exposing them to the internet
-- **Zero Trust Architecture**: No SSH keys, no bastion hosts, no direct internet access required
-- **Custom AMI Integration**: Demonstrates how to install SSM Agent on custom AMIs that don't have it pre-installed
-- **VPC Endpoints**: Private connectivity to AWS services without internet gateway dependency
-- **S3 Gateway Endpoint**: Cost-effective S3 access for downloading SSM Agent packages
+* **S3 Gateway Endpoint (`com.amazonaws.eu-west-1.s3`)** adds a prefix-list route to the private route tables so EC2 instances can pull `.deb` packages from S3 over the AWS backbone without NAT or internet access.
 
-## High Level Architecture
-* VPC Interface Endpoints and S3 Gateway Endpoints work differently:
-    * Interface Endpoints use AWS PrivateLink to communicate with AWS services
-    * Interface Endpoints create network interfaces in your subnets and use AWS PrivateLink
-    * S3 Gateway Endpoint routes traffic directly to S3 buckets via route table entries, not through a centralized endpoint
-    * S3 Gateway Endpoint works through route table entries to direct S3 traffic through AWS backbone
+* **Session & Bootstrap Flow:**
 
-```
-┌───────────────────────────────────────────────────────────────┐
-│                        AWS Region (ap-southeast-1)            │
-│                                                               │
-│  ┌────────────────────────────────────────────────────────┐   │
-│  │                    VPC (10.0.0.0/16)                   │   │
-│  │                                                        │   │
-│  │  ┌─────────────────┐  ┌─────────────────┐              │   │
-│  │  │ Private Subnet  │  │ Private Subnet  │              │   │
-│  │  │   10.0.253.0/24 │  │   10.0.254.0/24 │              │   │
-│  │  │                 │  │                 │              │   │
-│  │  │ ┌─────────────┐ │  │ ┌─────────────┐ │              │   │
-│  │  │ │EC2 Instance │ │  │ │EC2 Instance │ │              │   │
-│  │  │ │(Custom AMI) │ │  │ │(Ubuntu 24.04)││              │   │
-│  │  │ │SSM Agent    │ │  │ │SSM Agent    │ │              │   │
-│  │  │ └─────────────┘ │  │ └─────────────┘ │              │   │
-│  │  └─────────────────┘  └─────────────────┘              │   │
-│  │           │                     │                      │   │
-│  │           └─────────┬───────────┘                      │   │
-│  │                     │                                  │   │
-│  │                     ▼                                  │   │
-│  │  ┌─────────────────────────────────────────────────┐   │   │
-│  │  │          Interface VPC Endpoints                │───┼───┼─▶ ┌────────────────┐
-│  │  │         (AWS PrivateLink)                       │   │   │   │ AWS PrivateLink│
-│  │  │  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐│   │   │   │                │
-│  │  │  │     SSM     │ │ SSM Messages│ │EC2 Messages ││   │   │   │ ┌─────────────┐│
-│  │  │  │  Interface  │ │  Interface  │ │  Interface  ││   │   │   │ │    SSM      ││
-│  │  │  │  Endpoint   │ │  Endpoint   │ │  Endpoint   ││   │   │   │ │   Service   ││
-│  │  │  └─────────────┘ └─────────────┘ └─────────────┘│   │   │   │ │             ││
-│  │  └─────────────────────────────────────────────────┘   │   │   │ └─────────────┘│
-│  │                                                        │   │   └────────────────┘
-│  │                                                        │   │            │
-│  │  ┌─────────────────────────────────────────────────┐   │   │            ▼
-│  │  │            Route Tables                         │   │   │   ┌────────────────┐
-│  │  │      (S3 Gateway Endpoint Routes)               │   │   │   │  User's Laptop │
-│  │  │                                                 │   │   │   │  AWS CLI +     │
-│  │  │  Private Route Tables:                          │   │   │   │  Session Mgr   │
-│  │  │  • 10.0.253.0/24                                │   │   │   │  Plugin        │
-│  │  │  • 10.0.254.0/24                                │   │   │   └────────────────┘
-│  │  │  • 10.0.255.0/24                                │   │   │
-│  │  │                                                 │   │   │
-│  │  │          ┌─────────────┐                        │   │   │
-│  │  │          │ S3 Gateway  │                        │   │   │   ┌─────────────┐
-│  │  │          │   Routes    │────────────────────────┼───┼───┼─▶ │ S3 Buckets  │
-│  │  │          └─────────────┘                        │   │   │   │             │
-│  │  └─────────────────────────────────────────────────┘   │   │   │ (Direct     │
-│  └────────────────────────────────────────────────────────┘   │   │  Routing)   │
-└───────────────────────────────────────────────────────────────┘   └─────────────┘
+  1. Local operator starts a session via AWS CLI + Session Manager Plugin over TLS/WebSocket.
 
-```
+  2. EC2 instances communicate with SSM / SSM Messages / EC2 Messages Interface Endpoints in the VPC over TCP `443`.
+
+  3. Instance 1 (`no-ssm-agent` custom AMI) runs user data (`wget amazon-ssm-agent.deb`), routing S3 traffic through the private route table and S3 Gateway Endpoint to Amazon S3 in `eu-west-1` with no Internet Gateway or NAT Gateway.
+
+## What I Did
+
+1. **Built a Custom No-SSM-Agent AMI in `eu-west-1`**
+
+   * Ran Packer (`amazon-ebs`) with Ubuntu 24.04 (`t3.micro`) to remove `amazon-ssm-agent` via `snap` and build a custom AMI (`ami-07cd8c7778a281072`) in `eu-west-1`.
+
+2. **Set Up Terraform Runtime & Region Config**
+
+   * Pinned Terraform `1.16.5` locally with `asdf set terraform 1.16.5` and set `eu-west-1` + `t3.micro` in `variables.tf`.
+
+   * Updated `fe-private-instances.tf` so `fe_private_instance1_ami` queries my own AMI (`owners = ["self"]`) and `user_data` pulls `amazon-ssm-agent.deb` from the `eu-west-1` S3 bucket.
+
+3. **Provisioned VPC, IAM & VPC Endpoints**
+
+   * Created VPC `10.0.0.0/16`, three private subnets (`10.0.253.0/24`, `10.0.254.0/24`, `10.0.255.0/24`), and private route tables with no IGW or NAT Gateway.
+
+   * Attached `AmazonSSMManagedInstanceCore` to the EC2 role/profile, configured security groups for TCP `443`, and deployed the S3 Gateway Endpoint plus `ssm`, `ssmmessages`, and `ec2messages` Interface Endpoints (`private_dns_enabled = true`).
+
+4. **Tested Session Manager & Agent Status**
+
+   * Connected to the private custom-AMI instance (`i-052c6dc7f3e099037`, IP `10.0.253.152`) via `aws ssm start-session`.
+
+   * Checked `ip addr`, verified `amazon-ssm-agent.service` was `active (running)`, and read `/var/log/user-data.log` to confirm the S3 download and install completed.
+
+## What I Learned
+
+* **Interface vs. Gateway Endpoints:** Interface endpoints create ENIs in your subnets and use PrivateLink + security groups, while Gateway Endpoints update route tables via AWS prefix lists without ENIs or interface hourly fees.
+
+* **All Three SSM Endpoints Matter:** `ssm`, `ssmmessages`, and `ec2messages` are all needed for Session Manager registration and interactive shell sessions.
+
+* **Fetching Packages Without Internet Access:** Even when external internet/`apt-get` is blocked, an S3 Gateway Endpoint lets user data download regional AWS packages directly from S3.
+
+* **Region & AMI Filters:** AMI IDs, `owners = ["self"]`, and regional S3 URLs (`s3.<region>.amazonaws.com/...`) have to match `eu-west-1` so `terraform plan` and `user_data` don't hit dead ends.
+
+* **Repo Hygiene:** `asdf set` sets the right Terraform version per folder, and `.gitignore` keeps `.terraform/`, `*.tfstate*`, and local temp/cache files out of Git.
+
+## Things to Watch Out For
+
+* **Match the S3 URL to `eu-west-1`:** If you change the region, update the `wget` URL in `user_data` to match the target region's S3 bucket so downloads don't fail or cross regions.
+
+* **VPC DNS Settings:** Keep `enable_dns_support = true` and `enable_dns_hostnames = true` enabled on the VPC so `private_dns_enabled = true` resolves endpoint DNS names properly.
+
+* **Reading Root Logs in Session Manager:** Sessions start as `ssm-user`, so use `sudo cat /var/log/user-data.log` when checking user data logs.
+
+* **Clean Up Costs Properly:**
+
+  * Run `terraform destroy` when finished so EC2 instances and Interface VPC Endpoints don't keep running.
+
+  * Packer AMIs and their EBS snapshots stay in your account after `terraform destroy`, so deregister the AMI and delete the snapshot in `eu-west-1` if you don't need them anymore.
 
 ## Terraform Resources
 
-### Core Infrastructure
+| Area | Resource / Data Source | Role |
+| :--- | :--- | :--- |
+| **VPC & Subnets** | `aws_vpc.frontend_vpc`, `aws_subnet.frontend_private_subnet01..03`, `aws_route_table.frontend_private_rtb01..03` | `10.0.0.0/16` VPC, three private subnets (`10.0.253.0/24`–`10.0.255.0/24`), and route tables |
+| **IAM** | `aws_iam_role.session_manager_role`, `aws_iam_role_policy_attachment.session_manager_policy`, `aws_iam_instance_profile.session_manager_profile` | EC2 role and profile with `AmazonSSMManagedInstanceCore` |
+| **Security Groups** | `aws_security_group.session_manager_sg`, `aws_security_group.vpc_endpoint_sg` | Outbound TCP `443` from EC2 to endpoints/S3; inbound TCP `443` to endpoints from `10.0.0.0/16` |
+| **Interface Endpoints** | `aws_vpc_endpoint.ssm`, `aws_vpc_endpoint.ssm_messages`, `aws_vpc_endpoint.ec2_messages` | PrivateLink endpoints for SSM control and session traffic |
+| **Gateway Endpoint** | `aws_vpc_endpoint.s3_gateway` | S3 route-table endpoint for downloading `amazon-ssm-agent.deb` |
+| **EC2 Instances** | `aws_instance.frontend_private_instance01..03` | Custom no-SSM Ubuntu AMI (`instance01`), Ubuntu 24.04 (`instance02`), Amazon Linux 2 (`instance03`) |
 
-- **VPC and Networking**
-  - `aws_vpc.frontend_vpc` - Main VPC with DNS support enabled
-  - `aws_subnet.frontend_private_subnet01/02/03` - Private subnets across AZs
-  - `aws_route_table.frontend_private_rtb01/02/03` - Route tables for private subnets
+## How to Run
 
-### IAM and Security
+### Prerequisites
 
-- **IAM Resources**
-  - `aws_iam_role.session_manager_role` - EC2 service role for Session Manager
-  - `aws_iam_role_policy_attachment.session_manager_policy` - AmazonSSMManagedInstanceCore policy
-  - `aws_iam_instance_profile.session_manager_profile` - Instance profile for EC2
+* Terraform `>= 1.12.0` (`asdf` with `1.16.5`)
 
-- **Security Groups**
-  - `aws_security_group.session_manager_sg` - Security group for EC2 instances
-  - `aws_security_group.vpc_endpoint_sg` - Security group for VPC endpoints
-  - Egress rules for HTTPS (443) and HTTP (80) traffic
+* Packer (optional, only if building the custom AMI again)
 
-### VPC Endpoints
+* AWS CLI configured for `eu-west-1`
 
-- **Interface Endpoints (AWS PrivateLink)**
-  - `aws_vpc_endpoint.ssm` - SSM service endpoint
-  - `aws_vpc_endpoint.ssm_messages` - SSM messages endpoint  
-  - `aws_vpc_endpoint.ec2_messages` - EC2 messages endpoint
-  - These create ENIs in your subnets and use AWS PrivateLink for secure communication
+* AWS Session Manager Plugin installed locally
 
-- **Gateway Endpoint (Route Table Integration)**
-  - `aws_vpc_endpoint.s3_gateway` - S3 gateway endpoint for cost-effective S3 access
-  - This adds routes to your route tables directing S3 traffic to AWS backbone
+### Deploy
 
-### EC2 Instances
+```bash
+terraform init
+terraform validate
+terraform plan
+terraform apply
+```
 
-- **Instance 01** (`aws_instance.frontend_private_instance01`)
-  - Custom AMI without pre-installed SSM Agent
-  - User data script installs SSM Agent
-  - Demonstrates manual SSM Agent installation
+### Connect & Verify
 
-- **Instance 02** (`aws_instance.frontend_private_instance02`)
-  - Ubuntu 24.04 LTS with pre-installed SSM Agent
-  - Ready-to-use Session Manager connectivity
+```bash
+terraform output instance_ids
+aws ssm start-session --target <INSTANCE_ID>
+```
 
-- **Instance 03** (`aws_instance.frontend_private_instance03`)
-  - Amazon Linux 2 with pre-installed SSM Agent
-  - Alternative Linux distribution example
+Inside the instance:
 
-### AMI Resources
+```bash
+ip addr
+systemctl status amazon-ssm-agent --no-pager
+sudo cat /var/log/user-data.log
+```
 
-- **Data Sources**
-  - `data.aws_ami.fe_private_instance1_ami` - Custom AMI lookup
-  - `data.aws_ami.fe_private_instance2_ami` - Ubuntu 24.04 AMI lookup
-  - `data.aws_ami.fe_private_instance3_ami` - Amazon Linux 2 AMI lookup
-
-## Key Features
-
-### 1. **Private Instance Access**
-- No SSH keys required
-- No bastion host needed
-- No direct internet connectivity
-- IAM-based access control
-
-### 2. **Custom AMI Support**
-- Automated SSM Agent installation via user data
-- S3 Gateway Endpoint for package downloads
-
-### 3. **Cost Optimization**
-- S3 Gateway Endpoint (no data transfer charges)
-- Interface endpoints only where necessary
-- Minimal security group rules
-
-### 4. **Security Best Practices**
-- Least privilege IAM policies
-- Private subnets with no internet gateway
-- VPC endpoints for AWS service communication
-- Security group restrictions
-
-## Usage
-
-1. **Deploy Infrastructure**
-   ```bash
-   terraform init
-   terraform plan
-   terraform apply
-   ```
-
-2. **Connect to Instances**
-   ```bash
-   # Get instance IDs from Terraform output
-   terraform output instance_ids
-   
-   # Connect using Session Manager
-   aws ssm start-session --target i-1234567890abcdef0
-   ```
-
-## Prerequisites
-
-- AWS CLI configured with appropriate permissions
-- Session Manager plugin installed locally
-- Terraform >= 1.12.0
-- IAM permissions for EC2, SSM, VPC, and S3
-
-## Clean Up
+### Destroy
 
 ```bash
 terraform destroy
 ```
-
-This will remove all created resources and associated costs.
