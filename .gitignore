@@ -1,0 +1,23 @@
+# Terraform local cache and state files
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfvars.json
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Packer temporary / crash files
+packer_cache/
+*.box
+
+# macOS and editor temp files
+.DS_Store
+.vscode/
+*.swp
+*.swo
+*~
